@@ -161,6 +161,75 @@ def parse_date(value: str) -> date | None:
         return None
 
 
+def should_start_task(issue: dict, start_date_field: str | None, today: date) -> bool:
+    if issue_type(issue) != "Task" or issue_status(issue) != "To Do" or is_done_issue(issue):
+        return False
+    start_date = parse_date(date_value(issue.get("fields") or {}, start_date_field))
+    return start_date is not None and start_date <= today
+
+
+def advance_started_tasks(
+    base_url: str,
+    email: str,
+    api_token: str,
+    issues: list[dict],
+    start_date_field: str | None,
+    today: date,
+    dry_run: bool = False,
+) -> list[str]:
+    """Move eligible tasks before composing the report; return failed issue keys."""
+    if not start_date_field:
+        print("WARNING: Start date field not found; skipping automatic transitions.", file=sys.stderr)
+        return []
+
+    headers = jira_headers(email, api_token)
+    failed: list[str] = []
+    for issue in issues:
+        if not should_start_task(issue, start_date_field, today):
+            continue
+        key = issue["key"]
+        # This repository is public; GitHub Actions logs must not expose Jira keys.
+        display_key = "task" if os.getenv("GITHUB_ACTIONS") == "true" else key
+        if dry_run:
+            print(f"DRY RUN: Would transition {display_key}: To Do -> In Progress")
+            continue
+
+        issue_url = f"{base_url}/rest/api/3/issue/{key}"
+        try:
+            # Recheck status and start date to reduce stale-search races.
+            current = request_json(
+                f"{issue_url}?fields=status,issuetype,{start_date_field}", "GET", headers
+            )
+            issue["fields"].update(current.get("fields") or {})
+            if not should_start_task(issue, start_date_field, today):
+                continue
+
+            url = f"{issue_url}/transitions"
+            transitions = request_json(url, "GET", headers).get("transitions", [])
+            transition = next(
+                (
+                    t for t in transitions
+                    if t.get("id")
+                    and t.get("isAvailable", True)
+                    and (t.get("to") or {}).get("name") == "In Progress"
+                ),
+                None,
+            )
+            if transition is None:
+                raise RuntimeError("No available transition to In Progress")
+
+            request_json(url, "POST", headers, {"transition": {"id": transition["id"]}})
+            # Jira confirms successful transitions with HTTP 204.
+            issue["fields"]["status"] = transition["to"]
+            print(f"Transitioned {display_key}: To Do -> In Progress")
+        except RuntimeError as exc:
+            failed.append(key)
+            detail = "Jira transition failed" if os.getenv("GITHUB_ACTIONS") == "true" else str(exc)
+            print(f"WARNING: Could not transition {display_key}: {detail}", file=sys.stderr)
+
+    return failed
+
+
 def section_name(issue: dict, today: date) -> str | None:
     if is_done_issue(issue):
         return None
@@ -316,29 +385,38 @@ def main() -> int:
     start_date_field = resolve_start_date_field(base_url, email, api_token)
     fields = JIRA_FIELDS + ([start_date_field] if start_date_field else [])
 
+    public_ci = os.getenv("GITHUB_ACTIONS") == "true"
     print(
         textwrap.dedent(
             f"""\
             Fetching Jira issues
-            Base URL: {base_url}
-            JQL: {jql}
+            Base URL: {"(hidden)" if public_ci else base_url}
+            JQL: {"(hidden)" if public_ci else jql}
             Start date field: {start_date_field or "-"}
             """
         ).strip()
     )
 
     issues = [issue for issue in fetch_jira_issues(base_url, email, api_token, jql, max_results, fields) if not is_done_issue(issue)]
+    failed = advance_started_tasks(
+        base_url, email, api_token, issues, start_date_field, datetime.now(KST).date(), dry_run
+    )
     if dry_run:
-        print_issue_summary(issues, start_date_field)
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            # Public CI may report counts, but not issue summaries or project identifiers.
+            print("Dry run complete; no Jira changes or Discord messages sent.")
+        else:
+            print_issue_summary(issues, start_date_field)
     else:
         send_report(webhook_url, base_url, issues, start_date_field)
     print(f"Fetched {len(issues)} issue(s).")
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        detail = "Jira/Discord request or configuration failed" if os.getenv("GITHUB_ACTIONS") == "true" else str(exc)
+        print(f"ERROR: {detail}", file=sys.stderr)
         raise SystemExit(1)
